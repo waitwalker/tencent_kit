@@ -44,9 +44,9 @@ Pod::Spec.new do |s|
   s.dependency 'Flutter'
   s.platform = :ios, '13.0'
 
-  # v3.5.11
+  # v3.6.23
   s.subspec 'vendor' do |sp|
-    sp.vendored_frameworks = 'Libraries/*.framework'
+    sp.vendored_frameworks = 'tencent_kit/TencentOpenAPI.xcframework'
     sp.frameworks = 'Security', 'SystemConfiguration', 'CoreGraphics', 'CoreTelephony', 'WebKit'
     sp.libraries = 'iconv', 'sqlite3', 'stdc++', 'z'
     sp.requires_arc = true
