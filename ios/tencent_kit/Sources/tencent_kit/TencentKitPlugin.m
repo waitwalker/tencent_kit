@@ -1,6 +1,6 @@
 #import "./include/tencent_kit/TencentKitPlugin.h"
-#import <QQApiInterface.h>
-#import <TencentOAuth.h>
+#import <TencentOpenAPI/QQApiInterface.h>
+#import <TencentOpenAPI/TencentOAuth.h>
 
 enum TencentScene {
     SCENE_QQ = 0,
@@ -21,10 +21,13 @@ enum TencentRetCode {
 
 @end
 
+typedef void (^TencentKitPendingCallback)(void);
+
 @implementation TencentKitPlugin {
     FlutterMethodChannel *_channel;
     TencentOAuth *_oauth;
     BOOL _forceWebLogin;
+    TencentKitPendingCallback _cachedOpenCallback;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -34,6 +37,9 @@ enum TencentRetCode {
     TencentKitPlugin *instance =
         [[TencentKitPlugin alloc] initWithChannel:channel];
     [registrar addApplicationDelegate:instance];
+    if ([registrar respondsToSelector:@selector(addSceneDelegate:)]) {
+        [registrar addSceneDelegate:instance];
+    }
     [registrar addMethodCallDelegate:instance channel:channel];
 }
 
@@ -55,12 +61,16 @@ enum TencentRetCode {
     } else if ([@"registerApp" isEqualToString:call.method]) {
         NSString *appId = call.arguments[@"appId"];
         NSString *universalLink = call.arguments[@"universalLink"];
-        if (universalLink != nil) {
-            _oauth = [[TencentOAuth alloc] initWithAppId:appId
-                                        andUniversalLink:universalLink
-                                             andDelegate:self];
-        } else {
-            _oauth = [[TencentOAuth alloc] initWithAppId:appId andDelegate:self];
+        BOOL enableUniversalLink = (universalLink != nil && universalLink.length > 0);
+        _oauth = [TencentOAuth sharedInstance];
+        [_oauth setupAppId:appId
+        enableUniveralLink:enableUniversalLink
+             universalLink:(enableUniversalLink ? universalLink : nil)
+                  delegate:self];
+        if (_cachedOpenCallback != nil) {
+            TencentKitPendingCallback callback = _cachedOpenCallback;
+            _cachedOpenCallback = nil;
+            callback();
         }
         result(nil);
     } else if ([@"isQQInstalled" isEqualToString:call.method]) {
@@ -256,48 +266,131 @@ enum TencentRetCode {
     result(nil);
 }
 
+#pragma mark - URL & Universal Link Handling
+
+- (BOOL)handleOpenURLNow:(NSURL *)url {
+    if (url == nil) {
+        return NO;
+    }
+    return [QQApiInterface handleOpenURL:url delegate:self] ||
+           ([TencentOAuth CanHandleOpenURL:url] && [TencentOAuth HandleOpenURL:url]);
+}
+
+- (BOOL)handleOrCacheOpenURL:(NSURL *)url {
+    if (url == nil) {
+        return NO;
+    }
+    if (_oauth != nil) {
+        return [self handleOpenURLNow:url];
+    }
+    __weak typeof(self) weakSelf = self;
+    TencentKitPendingCallback previousCallback = _cachedOpenCallback;
+    _cachedOpenCallback = ^() {
+        if (previousCallback != nil) {
+            previousCallback();
+        }
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf handleOpenURLNow:url];
+        }
+    };
+    return NO;
+}
+
+- (BOOL)handleUniversalLinkNow:(NSURL *)url {
+    if (url == nil) {
+        return NO;
+    }
+    return [QQApiInterface handleOpenUniversallink:url delegate:self] ||
+           ([TencentOAuth CanHandleUniversalLink:url] &&
+            [TencentOAuth HandleUniversalLink:url]);
+}
+
+- (BOOL)handleOrCacheUniversalLink:(NSUserActivity *)userActivity {
+    if (userActivity == nil ||
+        ![userActivity.activityType isEqualToString:NSUserActivityTypeBrowsingWeb]) {
+        return NO;
+    }
+    NSURL *url = userActivity.webpageURL;
+    if (url == nil) {
+        return NO;
+    }
+    if (_oauth != nil) {
+        return [self handleUniversalLinkNow:url];
+    }
+    __weak typeof(self) weakSelf = self;
+    TencentKitPendingCallback previousCallback = _cachedOpenCallback;
+    _cachedOpenCallback = ^() {
+        if (previousCallback != nil) {
+            previousCallback();
+        }
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf handleUniversalLinkNow:url];
+        }
+    };
+    return NO;
+}
+
 #pragma mark - AppDelegate
 
 - (BOOL)application:(UIApplication *)application handleOpenURL:(NSURL *)url {
-    return
-        [QQApiInterface handleOpenURL:url
-                             delegate:self] ||
-        ([TencentOAuth CanHandleOpenURL:url] && [TencentOAuth HandleOpenURL:url]);
+    return [self handleOrCacheOpenURL:url];
 }
 
 - (BOOL)application:(UIApplication *)application
               openURL:(NSURL *)url
     sourceApplication:(NSString *)sourceApplication
            annotation:(id)annotation {
-    return
-        [QQApiInterface handleOpenURL:url
-                             delegate:self] ||
-        ([TencentOAuth CanHandleOpenURL:url] && [TencentOAuth HandleOpenURL:url]);
+    return [self handleOrCacheOpenURL:url];
 }
 
 - (BOOL)application:(UIApplication *)application
             openURL:(NSURL *)url
             options:
                 (NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
-    return
-        [QQApiInterface handleOpenURL:url
-                             delegate:self] ||
-        ([TencentOAuth CanHandleOpenURL:url] && [TencentOAuth HandleOpenURL:url]);
+    return [self handleOrCacheOpenURL:url];
 }
 
 - (BOOL)application:(UIApplication *)application
     continueUserActivity:(NSUserActivity *)userActivity
       restorationHandler:(void (^)(NSArray *_Nonnull))restorationHandler {
-    if ([userActivity.activityType
-            isEqualToString:NSUserActivityTypeBrowsingWeb]) {
-        NSURL *url = userActivity.webpageURL;
-        if (url != nil) {
-            return [QQApiInterface handleOpenUniversallink:url delegate:self] ||
-                   ([TencentOAuth CanHandleUniversalLink:url] &&
-                    [TencentOAuth HandleUniversalLink:url]);
-        }
+    return [self handleOrCacheUniversalLink:userActivity];
+}
+
+#pragma mark - FlutterSceneLifeCycleDelegate
+
+- (BOOL)scene:(UIScene *)scene
+    willConnectToSession:(UISceneSession *)session
+                 options:(nullable UISceneConnectionOptions *)connectionOptions
+    API_AVAILABLE(ios(13.0)) {
+    if (connectionOptions == nil) {
+        return NO;
     }
-    return NO;
+    BOOL handled = NO;
+    if (connectionOptions.URLContexts.count > 0) {
+        handled = [self scene:scene openURLContexts:connectionOptions.URLContexts] || handled;
+    }
+    for (NSUserActivity *userActivity in connectionOptions.userActivities) {
+        handled = [self scene:scene continueUserActivity:userActivity] || handled;
+    }
+    return handled;
+}
+
+- (BOOL)scene:(UIScene *)scene
+    openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts
+    API_AVAILABLE(ios(13.0)) {
+    BOOL handled = NO;
+    for (UIOpenURLContext *context in URLContexts) {
+        handled = [self handleOrCacheOpenURL:context.URL] || handled;
+    }
+    return handled;
+}
+
+- (BOOL)scene:(UIScene *)scene
+    continueUserActivity:(NSUserActivity *)userActivity
+    API_AVAILABLE(ios(13.0)) {
+    return [self handleOrCacheUniversalLink:userActivity];
 }
 
 #pragma mark - TencentSessionDelegate
